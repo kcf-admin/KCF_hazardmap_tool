@@ -65,7 +65,7 @@ def process_multiple_hazard_maps(gdf_patients, zip_filepaths, hazard_type):
 
         try:
             with tempfile.TemporaryDirectory() as tmpdir:
-                # 1. ZIPファイルを解凍する
+                # 1. ZIPファイルの中身を安全に解凍する
                 with zipfile.ZipFile(zip_path, 'r') as z:
                     for info in z.infolist():
                         try:
@@ -118,28 +118,59 @@ def process_multiple_hazard_maps(gdf_patients, zip_filepaths, hazard_type):
 
                     if not joined_data.empty:
                         if hazard_type == "flood":
-                            # 洪水の浸水ランク列を探す
+                            # 洪水の浸水ランク列を探す（超・強化版）
                             target_col = None
-                            for col_name in ['A31_205', 'A31_105', 'A31_005', 'A31_05', '浸水ランク', '浸水ランクコード']:
+                            
+                            # ① ありがちな名前を幅広く探す
+                            possible_names = ['A31_205', 'A31_105', 'A31_005', 'A31_05', 'A31_004', '浸水ランク', '浸水ランクコード', 'RANK', 'rank', 'ランク', '浸水深', '水深']
+                            for col_name in possible_names:
                                 if col_name in joined_data.columns:
                                     target_col = col_name
                                     break
                             
+                            # ② 名前の一部に「rank」「深」「A31_」が含まれるものを探す
                             if not target_col:
-                                fallback_cols = [col for col in joined_data.columns if (col.startswith('A31_') and col.endswith('05')) or 'ランク' in col]
-                                if fallback_cols:
-                                    target_col = fallback_cols[0]
+                                for col in joined_data.columns:
+                                    if 'rank' in col.lower() or 'ランク' in col or '深' in col or (col.startswith('A31_') and col.endswith('5')):
+                                        target_col = col
+                                        break
+                                        
+                            # ③ 最終奥義：中身の「数字」を見て自動判定する
+                            if not target_col:
+                                for col in joined_data.columns:
+                                    if col not in ['geometry', 'name', 'index_right', 'description']:
+                                        try:
+                                            vals = pd.to_numeric(joined_data[col], errors='coerce').dropna().unique()
+                                            # 値が 1~6 や 11~15 の範囲に収まる列があれば、それをランク列とみなす
+                                            if len(vals) > 0 and all(v in [1,2,3,4,5,6,11,12,13,14,15] for v in vals):
+                                                target_col = col
+                                                break
+                                        except Exception:
+                                            pass
+                            
+                            # ④ どうしても見つからなかった場合、画面に列名を表示して手がかりを出す
+                            if not target_col:
+                                st.warning(f"⚠️ 洪水のランク列が見つかりません。実際の列名: {list(joined_data.columns)}")
 
                             if target_col:
+                                # 数値化できるもの（2以上）と、文字で書き込まれているものを両方救済する
                                 rank_numeric = pd.to_numeric(joined_data[target_col], errors='coerce')
-                                danger_codes = [2, 3, 4, 5, 6, 12, 13, 14, 15] 
-                                joined_data = joined_data[rank_numeric.isin(danger_codes)]
+                                
+                                mask_numeric = (rank_numeric >= 2) & (rank_numeric != 11)
+                                mask_text = rank_numeric.isna() & (joined_data[target_col].astype(str) != 'nan') & (joined_data[target_col].astype(str).str.strip() != '')
+                                
+                                joined_data = joined_data[mask_numeric | mask_text]
+                                
                                 if not joined_data.empty:
                                     joined_data['rank_code'] = joined_data[target_col]
                                     all_matched_dfs.append(joined_data[['name', 'rank_code']])
-                                    
+                            else:
+                                # 列が見つからない場合でも、浸水エリアに入っている人は救済して残す
+                                joined_data['rank_code'] = "ランク列不明（浸水エリア内）"
+                                all_matched_dfs.append(joined_data[['name', 'rank_code']])
+                                
                         elif hazard_type == "tsunami":
-                            # 津波の浸水ランク列を探す
+                            # 津波の浸水ランク列(A40_003等)を探す
                             target_col = None
                             for col_name in ['A40_003', 'A40_03', '浸水深', '浸水ランク']:
                                 if col_name in joined_data.columns:
@@ -195,17 +226,10 @@ def process_multiple_hazard_maps(gdf_patients, zip_filepaths, hazard_type):
                 }
                 final_df['浸水レベル'] = final_df['rank_numeric'].map(flood_map).fillna(final_df['rank_code'].astype(str))
                 
-           elif hazard_type == "tsunami":
-                tsunami_map = {
-                    1: "0.5m未満",
-                    2: "0.5m～3.0m未満",
-                    3: "3.0m～5.0m未満",
-                    4: "5.0m～10.0m未満",
-                    5: "10.0m～20.0m未満",
-                    6: "20.0m以上"
-                }
-                final_df['浸水レベル'] = final_df['rank_numeric'].map(tsunami_map).fillna(final_df['rank_code'].astype(str))
-               
+            elif hazard_type == "tsunami":
+                # 津波データはShapefileに書き込まれている情報をそのまま出力する
+                final_df['浸水レベル'] = final_df['rank_code'].astype(str)
+            
             # 必要な列だけを残す
             final_df = final_df[['name', '浸水レベル']]
         else:
@@ -213,13 +237,12 @@ def process_multiple_hazard_maps(gdf_patients, zip_filepaths, hazard_type):
             final_df = final_df[['name']]
 
         # --- 患者番号での並び替え（自然順） ---
-        # 可能な限り数値として解釈してソートする
         final_df['sort_key'] = pd.to_numeric(final_df['name'], errors='coerce')
         final_df = final_df.sort_values(by=['sort_key', 'name'])
         final_df = final_df.drop(columns=['sort_key'])
 
     return final_df
-
+    
 def to_excel_combined(df_tsunami, df_flood, df_landslide):
     """判定結果を1つのExcelファイルの別シートにまとめて出力する"""
     output = io.BytesIO()
